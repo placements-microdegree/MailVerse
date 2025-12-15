@@ -7,7 +7,7 @@ export const requireAuth = async (req, res, next) => {
   try {
     const token = req.cookies?.[COOKIE_NAME];
     if (!token) return res.status(401).json({ error: "Not authenticated" });
-    const payload = jwt.verify(
+    const payload = jwt.verify( 
       token,
       process.env.JWT_SECRET || "dev_secret_change_me"
     );
