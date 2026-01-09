@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import PropTypes from "prop-types";
 import axios, { API_BASE_URL } from "../api";
 
 const MessagePage = ({ route, onClose }) => {
@@ -16,7 +17,7 @@ const MessagePage = ({ route, onClose }) => {
     }
 
     const params = new URLSearchParams(
-      (route && route.split("?")[1]) || globalThis.location.search
+      route?.split("?")?.[1] || globalThis.location.search
     );
     const userId = params.get("userId");
     const id = params.get("id");
@@ -34,7 +35,38 @@ const MessagePage = ({ route, onClose }) => {
             userId
           )}&id=${encodeURIComponent(id)}`
         );
-        setMessage(res.data);
+        const full = res.data;
+        setMessage(full);
+        // dispatch a local read-mark event immediately so UI updates even if backend mark fails
+        try {
+          globalThis.dispatchEvent(
+            new CustomEvent("messageMarkedReadLocal", { detail: { id } })
+          );
+        } catch {
+          /* ignore */
+        }
+        // if message is unread, mark it read on the server and notify the app
+        if (full?.unread) {
+          try {
+            await axios.post(
+              `/gmail/mark-read?userId=${encodeURIComponent(
+                userId
+              )}&id=${encodeURIComponent(id)}`
+            );
+            // update local copy
+            setMessage((m) => (m ? { ...m, unread: false } : m));
+            try {
+              globalThis.dispatchEvent(
+                new CustomEvent("messageMarkedRead", { detail: { id } })
+              );
+            } catch {
+              /* ignore */
+            }
+          } catch (e) {
+            // non-fatal
+            console.warn("Failed to mark message read", e?.message || e);
+          }
+        }
       } catch (err) {
         const details =
           err?.response?.data?.details ||
@@ -91,7 +123,10 @@ const MessagePage = ({ route, onClose }) => {
         <div className="flex-1 min-h-0 overflow-auto">
           <h5 className="mb-2">{message.subject}</h5>
           <div className="text-muted small mb-3">
-            From: {message.from} — {message.date}
+            <div>From: {message.from}</div>
+            {message.to ? <div>To: {message.to}</div> : null}
+            {message.cc ? <div>Cc: {message.cc}</div> : null}
+            <div>{message.date}</div>
           </div>
           <div
             className="message-body"
@@ -104,6 +139,11 @@ const MessagePage = ({ route, onClose }) => {
       )}
     </div>
   );
+};
+
+MessagePage.propTypes = {
+  route: PropTypes.string.isRequired,
+  onClose: PropTypes.func.isRequired,
 };
 
 export default MessagePage;

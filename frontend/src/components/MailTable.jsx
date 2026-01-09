@@ -89,9 +89,23 @@ const MailTable = ({ emails = [], onOpenMessage, loading = false }) => {
                           Recruiter
                         </span>
                       ) : null}
+                      {email.unread ? (
+                        <span className="badge badge-primary ml-2 hidden md:inline-flex">
+                          Unread
+                        </span>
+                      ) : (
+                        <span className="badge badge-muted ml-2 hidden md:inline-flex">
+                          Read
+                        </span>
+                      )}
                       {typeof replyCount === "number" ? (
                         <span className="badge badge-muted ml-2 hidden md:inline-flex">
                           Replies: {replyCount}
+                        </span>
+                      ) : null}
+                      {email.to ? (
+                        <span className="ml-2 text-xs text-muted hidden md:inline">
+                          To: {email.to}
                         </span>
                       ) : null}
                     </div>
@@ -119,6 +133,8 @@ MailTable.propTypes = {
     PropTypes.shape({
       id: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
       from: PropTypes.string,
+      to: PropTypes.string,
+      cc: PropTypes.string,
       subject: PropTypes.string,
       snippet: PropTypes.string,
       date: PropTypes.string,

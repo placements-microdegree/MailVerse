@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import axios, { API_BASE_URL } from "./api";
 import UserSidebar from "./components/UserSidebar";
 import MailTable from "./components/MailTable";
@@ -27,6 +27,9 @@ function AppClean() {
   });
 
   const [emails, setEmails] = useState([]);
+  const [mailTotal, setMailTotal] = useState(null);
+  const [nextPageToken, setNextPageToken] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [users, setUsers] = useState([]);
   const [selectedUser, setSelectedUser] = useState(null);
   const [route, setRoute] = useState(
@@ -41,6 +44,8 @@ function AppClean() {
   const [showReplyCounts, setShowReplyCounts] = useState(false);
   const [loadingEmails, setLoadingEmails] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const READ_TTL_MS = 5 * 60 * 1000; // 5 minutes
+  const readOverridesRef = useRef({}); // { [id]: expiry }
 
   useEffect(() => {
     const root = document.documentElement;
@@ -84,16 +89,49 @@ function AppClean() {
   };
 
   const fetchEmailsForUser = async (user) => {
-    if (!user?.id) return;
+    if (!user?.id) return [];
+    // default: initial load (reset pagination)
+    return fetchEmailsForUserPaged(user, { reset: true });
+  };
+
+  // paged fetch helper: supports reset (first page) or append (load more)
+  const fetchEmailsForUserPaged = async (
+    user,
+    { reset = true, pageSize = 25, pageToken: explicitPageToken } = {}
+  ) => {
+    if (!user?.id) return [];
     setSelectedUser(user);
-    setLoadingEmails(true);
+    if (reset) {
+      setLoadingEmails(true);
+      setNextPageToken(null);
+    } else {
+      setLoadingMore(true);
+    }
     try {
-      const res = await axios.get(
-        `/gmail/emails?userId=${encodeURIComponent(
-          user.id
-        )}&includeReplyCounts=${showReplyCounts}`
-      );
-      setEmails(res.data || []);
+      const params = new URLSearchParams();
+      params.set("userId", user.id);
+      params.set("includeReplyCounts", String(showReplyCounts));
+      if (!reset && explicitPageToken)
+        params.set("pageToken", explicitPageToken);
+      if (pageSize) params.set("pageSize", String(pageSize));
+
+      const url = `/gmail/emails?${params.toString()}`;
+      const res = await axios.get(url);
+      const data = res.data || {};
+      const list = data.emails || [];
+      const totalFromApi = typeof data.total === "number" ? data.total : null;
+      if (reset) {
+        setEmails(list);
+        setMailTotal(totalFromApi !== null ? totalFromApi : list.length);
+      } else {
+        setEmails((prev) => {
+          const newList = [...prev, ...list];
+          setMailTotal(totalFromApi !== null ? totalFromApi : newList.length);
+          return newList;
+        });
+      }
+      setNextPageToken(data.nextPageToken || null);
+      return list;
     } catch (err) {
       const details =
         err?.response?.data?.details || err?.message || "Unknown error";
@@ -114,29 +152,251 @@ function AppClean() {
             user.email || ""
           )}`;
           globalThis.location.href = url;
-          return;
+          return [];
         }
       }
       alert(`Failed to fetch emails: ${details}`);
-      setEmails([]);
+      if (reset) setEmails([]);
+      return [];
     } finally {
-      setLoadingEmails(false);
+      if (reset) setLoadingEmails(false);
+      else setLoadingMore(false);
     }
   };
+
+  const loadMoreEmails = async () => {
+    if (!selectedUser || !nextPageToken) return;
+    // prevent concurrent loads
+    if (loadingMore || loadingEmails) return;
+    await fetchEmailsForUserPaged(selectedUser, {
+      reset: false,
+      pageSize: 25,
+      pageToken: nextPageToken,
+    });
+  };
+
+  const scrollRef = useRef(null);
+  const sentinelRef = useRef(null);
+  const scrollPositionRef = useRef(0);
+  const loadTriggeredRef = useRef(false);
+  const markReadLocalRef = useRef(null);
+
+  // Helper: if sentinel is within root's viewport + margin, trigger load
+  const checkSentinelAndLoad = () => {
+    try {
+      const root = scrollRef.current;
+      const sentinel = sentinelRef.current;
+      if (!root || !sentinel) return;
+      const margin = 400; // should match observer rootMargin
+      const sentinelTop = sentinel.offsetTop;
+      const visibleBottom = root.scrollTop + root.clientHeight + margin;
+      if (
+        sentinelTop <= visibleBottom &&
+        nextPageToken &&
+        !loadingMore &&
+        !loadingEmails &&
+        !loadTriggeredRef.current
+      ) {
+        loadTriggeredRef.current = true;
+        const p = loadMoreEmails();
+        if (p && typeof p.then === "function") {
+          p.finally(() => {
+            loadTriggeredRef.current = false;
+          });
+        } else {
+          loadTriggeredRef.current = false;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // IntersectionObserver to auto-load when the sentinel becomes visible
+  useEffect(() => {
+    const rootEl = scrollRef.current || null;
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return undefined;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const ent = entries[0];
+        // debug to help diagnose missed intersections
+        try {
+          console.debug("sentinel intersection", ent?.isIntersecting, {
+            nextPageToken,
+            loadingMore,
+            loadingEmails,
+          });
+        } catch {
+          /* ignore */
+        }
+        if (
+          ent?.isIntersecting &&
+          nextPageToken &&
+          !loadingMore &&
+          !loadingEmails &&
+          !loadTriggeredRef.current
+        ) {
+          loadTriggeredRef.current = true;
+          const p = loadMoreEmails();
+          if (p && typeof p.then === "function") {
+            p.finally(() => {
+              loadTriggeredRef.current = false;
+            });
+          } else {
+            loadTriggeredRef.current = false;
+          }
+        }
+      },
+      { root: rootEl, rootMargin: "0px 0px 400px 0px" }
+    );
+    obs.observe(sentinel);
+    return () => obs.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    nextPageToken,
+    loadingMore,
+    loadingEmails,
+    selectedUser,
+    route,
+    emails.length,
+  ]);
+
+  // Restore saved scroll position when returning from a message view
+  useEffect(() => {
+    if (!route.startsWith("/message")) {
+      // wait a tick for DOM to render
+      const t = setTimeout(() => {
+        try {
+          if (
+            scrollRef.current &&
+            typeof scrollPositionRef.current === "number"
+          ) {
+            scrollRef.current.scrollTop = scrollPositionRef.current;
+          }
+          // after restoring scroll, ensure sentinel is checked to trigger load if needed
+          checkSentinelAndLoad();
+        } catch {
+          /* ignore */
+        }
+      }, 0);
+      return () => clearTimeout(t);
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route]);
 
   useEffect(() => {
     const onPop = () =>
       setRoute(globalThis.location.pathname + globalThis.location.search);
     globalThis.addEventListener("popstate", onPop);
-    return () => globalThis.removeEventListener("popstate", onPop);
+    // listen for message read events from MessagePage to update list
+    const onMarked = (e) => {
+      try {
+        const id = e?.detail?.id;
+        if (!id) return;
+        markReadLocalRef.current?.(id);
+      } catch {
+        /* ignore */
+      }
+    };
+    const onMarkedLocal = (e) => {
+      try {
+        const id = e?.detail?.id;
+        if (!id) return;
+        markReadLocalRef.current?.(id);
+      } catch {
+        /* ignore */
+      }
+    };
+    globalThis.addEventListener("messageMarkedRead", onMarked);
+    globalThis.addEventListener("messageMarkedReadLocal", onMarkedLocal);
+    // cleanup listeners
+    return () => {
+      globalThis.removeEventListener("popstate", onPop);
+      globalThis.removeEventListener("messageMarkedRead", onMarked);
+      globalThis.removeEventListener("messageMarkedReadLocal", onMarkedLocal);
+    };
   }, []);
 
-  const openMessagePage = (user, messageId) => {
+  // Read override storage (session-only)
+  const loadReadOverrides = () => {
+    try {
+      const raw = sessionStorage.getItem("readOverrides");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw || "{}");
+      const now = Date.now();
+      const out = {};
+      let changed = false;
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && v > now) out[k] = v;
+        else changed = true;
+      }
+      if (changed) sessionStorage.setItem("readOverrides", JSON.stringify(out));
+      return out;
+    } catch {
+      return {};
+    }
+  };
+
+  const saveReadOverrides = (obj) => {
+    try {
+      sessionStorage.setItem("readOverrides", JSON.stringify(obj || {}));
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const markReadLocal = (id, ttl = READ_TTL_MS) => {
+    try {
+      const expires = Date.now() + ttl;
+      readOverridesRef.current = {
+        ...(readOverridesRef.current || {}),
+        [id]: expires,
+      };
+      saveReadOverrides(readOverridesRef.current);
+      setEmails((prev) => {
+        const idx = prev.findIndex((x) => String(x.id) === String(id));
+        if (idx === -1) return prev;
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], unread: false };
+        return copy;
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // keep latest function for event listeners without re-registering
+  markReadLocalRef.current = markReadLocal;
+
+  // initialize overrides on mount
+  useEffect(() => {
+    readOverridesRef.current = loadReadOverrides();
+  }, []);
+
+  const openMessagePage = async (user, messageId) => {
     if (!user?.id || !messageId) return;
+    let emailObj = emails.find((e) => String(e.id) === String(messageId));
+    if (!emailObj) {
+      // attempt to refresh list and check again
+      const fresh = await fetchEmailsForUser(user);
+      emailObj = (fresh || []).find((e) => String(e.id) === String(messageId));
+      if (!emailObj) {
+        alert("Message not found (it may have been deleted). Refreshed list.");
+        return;
+      }
+    }
     const url = `/message?userId=${encodeURIComponent(
       user.id
     )}&id=${encodeURIComponent(messageId)}`;
-    const emailObj = emails.find((e) => String(e.id) === String(messageId));
+    // save current scroll position so we can restore it when returning
+    try {
+      scrollPositionRef.current = scrollRef.current?.scrollTop || 0;
+    } catch {
+      /* ignore */
+    }
     globalThis.history.pushState({ email: emailObj || null }, "", url);
     setRoute(globalThis.location.pathname + globalThis.location.search);
   };
@@ -561,9 +821,15 @@ function AppClean() {
                             const res = await axios.get(
                               `/gmail/emails?userId=${encodeURIComponent(
                                 selectedUser.id
-                              )}&includeReplyCounts=${val}`
+                              )}&includeReplyCounts=${val}&all=true`
                             );
-                            setEmails(res.data || []);
+                            const data = res.data || {};
+                            setEmails(data.emails || []);
+                            setMailTotal(
+                              typeof data.total === "number"
+                                ? data.total
+                                : (data.emails || []).length
+                            );
                           } catch (err) {
                             console.error(
                               "Failed to refetch with reply counts",
@@ -582,22 +848,55 @@ function AppClean() {
                 </div>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-auto">
+              <div className="flex-1 min-h-0 overflow-auto" ref={scrollRef}>
+                <div className="mb-2 flex items-center justify-between">
+                  <div className="text-sm text-muted">
+                    Retrieved:{" "}
+                    {typeof mailTotal === "number" ? mailTotal : emails.length}{" "}
+                    messages
+                  </div>
+                </div>
                 <MailTable
-                  emails={emails.filter((m) => {
-                    if (filterRecruiterByKeywordsOnly) {
-                      if (selectedKeyword)
-                        return matchesKeyword(m, selectedKeyword);
-                      return isKeywordRecruiter(m);
-                    }
-                    if (filterRecruiterOnly) return m.isRecruiter;
-                    if (filterNonRecruiterOnly)
-                      return !m.isRecruiter && !isKeywordRecruiter(m);
-                    return true;
-                  })}
+                  emails={
+                    // apply local read overrides before filtering
+                    emails
+                      .map((m) => {
+                        const hasOverride = readOverridesRef.current?.[m.id];
+                        if (hasOverride && Date.now() < hasOverride) {
+                          return { ...m, unread: false };
+                        }
+                        return m;
+                      })
+                      .filter((m) => {
+                        if (filterRecruiterByKeywordsOnly) {
+                          if (selectedKeyword)
+                            return matchesKeyword(m, selectedKeyword);
+                          return isKeywordRecruiter(m);
+                        }
+                        if (filterRecruiterOnly) return m.isRecruiter;
+                        if (filterNonRecruiterOnly)
+                          return !m.isRecruiter && !isKeywordRecruiter(m);
+                        return true;
+                      })
+                  }
                   loading={loadingEmails}
                   onOpenMessage={(id) => openMessagePage(selectedUser, id)}
                 />
+                <div className="d-flex justify-content-center mt-2 mb-4">
+                  {nextPageToken ? (
+                    <div ref={sentinelRef} className="w-full text-center py-2">
+                      {loadingMore ? (
+                        <div className="text-sm text-muted">Loading...</div>
+                      ) : (
+                        <div className="text-sm text-muted">
+                          Scroll to load more
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-muted small">No more messages</div>
+                  )}
+                </div>
               </div>
             </>
           )}

@@ -9,7 +9,8 @@ const router = express.Router();
 router.get("/google", requireAuth, (req, res) => {
   const oauth2Client = createOAuthClient(req);
   const scopes = [
-    "https://www.googleapis.com/auth/gmail.readonly",
+    // need modify scope so server can change labels (mark read)
+    "https://www.googleapis.com/auth/gmail.modify",
     "profile",
     "email",
   ];

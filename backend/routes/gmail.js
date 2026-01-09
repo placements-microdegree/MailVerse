@@ -2,8 +2,8 @@ import express from "express";
 import { google } from "googleapis";
 import dotenv from "dotenv";
 dotenv.config();
-import AppUser from "../models/AppUser.js";
 import { requireAuth } from "../middleware/auth.js";
+import attachGoogleAuth from "../middleware/googleAuth.js";
 
 const router = express.Router();
 
@@ -34,98 +34,157 @@ function isRecruiterLike(from = "", subject = "", snippet = "") {
   return false;
 }
 
-// GET /gmail/emails?userId=<id>
-router.get("/emails", requireAuth, async (req, res) => {
+const headerValue = (headers, name) =>
+  (headers || []).find((h) => h.name === name)?.value || "";
+
+const isUnread = (labelIds) =>
+  Array.isArray(labelIds) ? labelIds.includes("UNREAD") : false;
+
+// GET /gmail/emails?userId=<id>&pageToken=&pageSize=&all=true
+router.get("/emails", requireAuth, attachGoogleAuth, async (req, res) => {
   try {
-    const userId = req.query.userId;
     const includeReplyCounts =
       String(req.query.includeReplyCounts || "false").toLowerCase() === "true";
-    let token = null;
-    if (userId) {
-      const user = await AppUser.findById(req.user.id, {
-        connectedAccounts: 1,
-      }).lean();
-      const acc = (user?.connectedAccounts || []).find(
-        (a) =>
-          String(a.googleId) === String(userId) ||
-          String(a.email) === String(userId)
-      );
-      token = acc?.accessToken || null;
-    }
-    if (!token)
-      return res
-        .status(400)
-        .json({ error: "No account token found for this user" });
+    const fetchAll = String(req.query.all || "false").toLowerCase() === "true";
+    const pageToken = req.query.pageToken || undefined;
+    const pageSize =
+      Number.parseInt(req.query.pageSize || "0", 10) || undefined;
 
-    // create a fresh client for this request with app credentials
-    const client = new google.auth.OAuth2(
-      process.env.GOOGLE_CLIENT_ID,
-      process.env.GOOGLE_CLIENT_SECRET,
-      process.env.REDIRECT_URI
-    );
-    client.setCredentials({ access_token: token });
-
+    const { client } = req.googleAuth;
     const gmail = google.gmail({ version: "v1", auth: client });
 
-    // Fetch up to 100 message ids
-    const listRes = await gmail.users.messages.list({
-      userId: "me",
-      maxResults: 100,
-    });
-    const messages = listRes.data.messages || [];
+    let messages = [];
+    let nextPageToken = null;
+    let resultSizeEstimate = null;
 
-    const emailList = await Promise.all(
-      messages.map(async (msg) => {
-        const msgData = await gmail.users.messages.get({
+    // Exclude common unwanted mail: Naukri invites, Hirist promotions, promotions category and spam
+    const excludeQ =
+      "-(from:@naukri.com OR from:@hirist.com OR category:promotions OR label:spam OR subject:(naukri OR hirist OR promotion OR promo))";
+
+    if (fetchAll) {
+      // Full mailbox walk (slow) - keep behavior for compatibility
+      let token = null;
+      do {
+        const listRes = await gmail.users.messages.list({
           userId: "me",
-          id: msg.id,
-          format: "metadata",
-          metadataHeaders: ["From", "Subject", "Date"],
+          maxResults: 500,
+          pageToken: token,
+          q: excludeQ,
         });
-        const headers = msgData.data.payload.headers || [];
-        const from = headers.find((h) => h.name === "From")?.value || "";
-        const subject = headers.find((h) => h.name === "Subject")?.value || "";
-        const date = headers.find((h) => h.name === "Date")?.value || "";
-        const snippet = msgData.data.snippet || "";
-        const recruiter = isRecruiterLike(from, subject, snippet);
+        if (listRes.data.messages) messages.push(...listRes.data.messages);
+        token = listRes.data.nextPageToken;
+      } while (token);
+    } else {
+      const listReq = { userId: "me", q: excludeQ };
+      if (pageSize) listReq.maxResults = pageSize;
+      if (pageToken) listReq.pageToken = pageToken;
+      const listRes = await gmail.users.messages.list(listReq);
+      messages = listRes.data.messages || [];
+      nextPageToken = listRes.data.nextPageToken || null;
+      resultSizeEstimate = listRes.data.resultSizeEstimate || null;
+    }
 
-        let replyCountRecruiter = undefined;
-        if (includeReplyCounts && msgData.data.threadId) {
-          try {
-            const thread = await gmail.users.threads.get({
-              userId: "me",
-              id: msgData.data.threadId,
-            });
-            const msgs = thread.data.messages || [];
-            replyCountRecruiter = msgs.reduce((acc, m) => {
-              const hs = m.payload?.headers || [];
-              const f = hs.find((h) => h.name === "From")?.value || "";
-              const s = hs.find((h) => h.name === "Subject")?.value || "";
-              const sn = m.snippet || "";
-              return acc + (isRecruiterLike(f, s, sn) ? 1 : 0);
-            }, 0);
-          } catch (e) {
-            replyCountRecruiter = 0;
-          }
-        }
-
-        return {
-          id: msg.id,
-          threadId: msgData.data.threadId,
-          from,
-          subject,
-          date,
-          snippet,
-          isRecruiter: recruiter,
-          replyCountRecruiter,
-        };
-      })
+    // Fetch message metadata in chunks to avoid huge Promise.all
+    const chunkSize = Number.parseInt(process.env.GMAIL_CHUNK_SIZE || "20", 10);
+    const pauseMs = Number.parseInt(process.env.GMAIL_PAUSE_MS || "500", 10);
+    const maxRetries = Number.parseInt(
+      process.env.GMAIL_MAX_RETRIES || "5",
+      10
     );
 
-    res.json(emailList);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    async function fetchMessageWithRetries(msgId) {
+      let attempt = 0;
+      let delay = 500;
+      while (attempt <= maxRetries) {
+        try {
+          const msgData = await gmail.users.messages.get({
+            userId: "me",
+            id: msgId,
+            format: "metadata",
+            metadataHeaders: ["From", "To", "Cc", "Subject", "Date"],
+          });
+
+          const headers = msgData.data.payload?.headers || [];
+          const from = headerValue(headers, "From");
+          const to = headerValue(headers, "To");
+          const cc = headerValue(headers, "Cc");
+          const subject = headerValue(headers, "Subject");
+          const date = headerValue(headers, "Date");
+          const snippet = msgData.data.snippet || "";
+          const recruiter = isRecruiterLike(from, subject, snippet);
+
+          let replyCountRecruiter;
+          if (includeReplyCounts && msgData.data.threadId) {
+            try {
+              const thread = await gmail.users.threads.get({
+                userId: "me",
+                id: msgData.data.threadId,
+              });
+              const msgs = thread.data.messages || [];
+              replyCountRecruiter = msgs.reduce((acc, m) => {
+                const hs = m.payload?.headers || [];
+                const f = headerValue(hs, "From");
+                const s = headerValue(hs, "Subject");
+                const sn = m.snippet || "";
+                return acc + (isRecruiterLike(f, s, sn) ? 1 : 0);
+              }, 0);
+            } catch {
+              replyCountRecruiter = 0;
+            }
+          }
+
+          return {
+            id: msgId,
+            threadId: msgData.data.threadId,
+            from,
+            to,
+            cc,
+            subject,
+            date,
+            snippet,
+            isRecruiter: recruiter,
+            unread: isUnread(msgData.data.labelIds),
+            replyCountRecruiter,
+          };
+        } catch (e) {
+          attempt += 1;
+          const status = e?.code || e?.response?.status;
+          const msg = (e?.message || String(e)).toLowerCase();
+          const isRateLimit =
+            status === 429 ||
+            msg.includes("quota") ||
+            msg.includes("rate limit");
+          if (attempt > maxRetries || !isRateLimit) {
+            console.warn(`Failed to fetch message ${msgId}:`, e?.message || e);
+            return null;
+          }
+          const jitter = Math.floor(Math.random() * 300);
+          await sleep(delay + jitter);
+          delay = Math.min(delay * 2, 30000);
+        }
+      }
+      return null;
+    }
+
+    const emailList = [];
+    for (let i = 0; i < messages.length; i += chunkSize) {
+      const chunk = messages.slice(i, i + chunkSize);
+      const results = await Promise.all(
+        chunk.map((m) => fetchMessageWithRetries(m.id))
+      );
+      for (const r of results) if (r) emailList.push(r);
+      if (i + chunkSize < messages.length) await sleep(pauseMs);
+    }
+
+    return res.json({
+      total: resultSizeEstimate ?? messages.length,
+      emails: emailList,
+      nextPageToken,
+    });
   } catch (err) {
     console.error("/gmail/emails error:", err?.message || err);
-    // If Google API returned an auth error, surface 401 so frontend can prompt re-auth
     const msg = err?.message || "Unknown error";
     if (
       msg.toLowerCase().includes("invalid") ||
@@ -137,67 +196,19 @@ router.get("/emails", requireAuth, async (req, res) => {
         .status(401)
         .json({ error: "Authentication error", details: msg });
     }
-    res.status(500).json({ error: "Failed to fetch emails", details: msg });
+    return res
+      .status(500)
+      .json({ error: "Failed to fetch emails", details: msg });
   }
 });
 
-// GET /gmail/auth
-router.get("/auth", requireAuth, async (req, res) => {
-  const scopes = [
-    "https://www.googleapis.com/auth/gmail.readonly",
-    "profile",
-    "email",
-  ];
-
-  const url = oauth2Client.generateAuthUrl({
-    access_type: "offline",
-    scope: scopes,
-    prompt: req.query.force === "true" ? "consent" : undefined, // force re-consent when asked
-  });
-
-  res.json({ url });
-});
-
-// GET /gmail/callback
-router.get("/callback", requireAuth, async (req, res) => {
-  const code = req.query.code;
-  const { tokens } = await oauth2Client.getToken(code);
-  // save tokens server-side (access_token, refresh_token, scope, expiry_date)
-  // e.g. await saveTokens(tokens);
-  // redirect to frontend without sending token in URL
-  res.redirect(process.env.FRONTEND_URL);
-});
-
-// GET single message body: /gmail/message?userId=...&id=...
-router.get("/message", requireAuth, async (req, res) => {
+// GET single message body: /gmail/message?id=...
+router.get("/message", requireAuth, attachGoogleAuth, async (req, res) => {
   try {
-    const userId = req.query.userId;
     const id = req.query.id;
     if (!id) return res.status(400).json({ error: "message id required" });
 
-    let token = null;
-    if (userId) {
-      const user = await AppUser.findById(req.user.id, {
-        connectedAccounts: 1,
-      }).lean();
-      const acc = (user?.connectedAccounts || []).find(
-        (a) =>
-          String(a.googleId) === String(userId) ||
-          String(a.email) === String(userId)
-      );
-      token = acc?.accessToken || null;
-    }
-    if (!token)
-      return res
-        .status(400)
-        .json({ error: "No account token found for this user" });
-
-    const client = new google.auth.OAuth2(
-      process.env.GOOGLE_CLIENT_ID,
-      process.env.GOOGLE_CLIENT_SECRET,
-      process.env.REDIRECT_URI
-    );
-    client.setCredentials({ access_token: token });
+    const { client } = req.googleAuth;
     const gmail = google.gmail({ version: "v1", auth: client });
 
     const msgData = await gmail.users.messages.get({
@@ -205,20 +216,18 @@ router.get("/message", requireAuth, async (req, res) => {
       id,
       format: "full",
     });
-    const headers = msgData.data.payload.headers || [];
+    const headers = msgData.data.payload?.headers || [];
 
     function extractBody(payload) {
       if (!payload) return "";
-      if (payload.body && payload.body.data) return payload.body.data;
+      if (payload?.body?.data) return payload.body.data;
       if (payload.parts && Array.isArray(payload.parts)) {
-        // prefer html then plain
         for (const p of payload.parts) {
           if (p.mimeType === "text/html" && p.body?.data) return p.body.data;
         }
         for (const p of payload.parts) {
           if (p.mimeType === "text/plain" && p.body?.data) return p.body.data;
         }
-        // nested
         for (const p of payload.parts) {
           if (p.parts) {
             const nested = extractBody(p);
@@ -233,23 +242,26 @@ router.get("/message", requireAuth, async (req, res) => {
     let body = "";
     if (rawBody) {
       try {
-        const b64 = rawBody.replace(/-/g, "+").replace(/_/g, "/");
+        const b64 = rawBody.replaceAll("-", "+").replaceAll("_", "/");
         body = Buffer.from(b64, "base64").toString("utf8");
-      } catch (e) {
+      } catch {
         body = rawBody;
       }
     }
 
     const result = {
       id,
-      from: headers.find((h) => h.name === "From")?.value || "",
-      subject: headers.find((h) => h.name === "Subject")?.value || "",
-      date: headers.find((h) => h.name === "Date")?.value || "",
+      from: headerValue(headers, "From"),
+      to: headerValue(headers, "To"),
+      cc: headerValue(headers, "Cc"),
+      subject: headerValue(headers, "Subject"),
+      date: headerValue(headers, "Date"),
       snippet: msgData.data.snippet || "",
       body,
+      unread: isUnread(msgData.data.labelIds),
     };
 
-    res.json(result);
+    return res.json(result);
   } catch (err) {
     console.error("/gmail/message error:", err?.message || err);
     const msg = err?.message || "Unknown error";
@@ -270,7 +282,64 @@ router.get("/message", requireAuth, async (req, res) => {
         .status(401)
         .json({ error: "Authentication error", details: msg });
     }
-    res.status(500).json({ error: "Failed to fetch message", details: msg });
+    return res
+      .status(500)
+      .json({ error: "Failed to fetch message", details: msg });
+  }
+});
+
+// POST /gmail/mark-read?id=... (or body.id)
+router.post("/mark-read", requireAuth, attachGoogleAuth, async (req, res) => {
+  try {
+    const id = req.query.id || req.body?.id;
+    if (!id) return res.status(400).json({ error: "message id required" });
+
+    const { client } = req.googleAuth;
+    const gmail = google.gmail({ version: "v1", auth: client });
+    await gmail.users.messages.modify({
+      userId: "me",
+      id,
+      requestBody: { removeLabelIds: ["UNREAD"] },
+    });
+    return res.json({ success: true, id });
+  } catch (err) {
+    const msg =
+      err?.message || err?.response?.data?.error?.message || "Unknown error";
+    const msgLower = String(msg).toLowerCase();
+    const status = err?.code || err?.response?.status;
+    const reason = err?.response?.data?.error?.errors?.[0]?.reason;
+    const isInsufficientScopes =
+      status === 403 &&
+      (msgLower.includes("insufficient") ||
+        msgLower.includes("authentication scopes") ||
+        reason === "insufficientPermissions");
+
+    // This happens when the connected Google account was authorized with gmail.readonly.
+    // Treat as an expected state and avoid spamming backend logs.
+    if (isInsufficientScopes) {
+      const hintEmail = req.googleAuth?.account?.email || "";
+      const reauthUrl = `${
+        process.env.BACKEND_BASE_URL || ""
+      }/auth/google?force=true&login_hint=${encodeURIComponent(hintEmail)}`;
+      return res.status(403).json({
+        error: "insufficient_scopes",
+        details: msg,
+        reauthUrl,
+      });
+    }
+
+    console.error("/gmail/mark-read error:", msg);
+    if (
+      msg.toLowerCase().includes("invalid") ||
+      msg.toLowerCase().includes("expected oauth") ||
+      err?.code === 401 ||
+      err?.response?.status === 401
+    ) {
+      return res
+        .status(401)
+        .json({ error: "Authentication error", details: msg });
+    }
+    return res.status(500).json({ error: "Failed to mark read", details: msg });
   }
 });
 
